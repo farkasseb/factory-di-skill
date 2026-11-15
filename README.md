@@ -1,73 +1,66 @@
 # Factory DI Skill
 
-AI skill reference for Swift Factory DI library (hmlongco/Factory) — correct imports, scoping, @MainActor patterns, testing, and common LLM mistakes.
+AI skill reference for the Swift Factory DI library (hmlongco/Factory): imports and linking, scopes, `@MainActor` factories, SwiftUI scene containers, testing, and common LLM mistakes. Written for Factory 3.x (3.5.3), with a reference listing what differs in 2.x.
 
-**This skill is slightly opinionated — it favors `FactoryKit` over the legacy `Factory` import, explicit scope specification over defaults, and `ContainerTrait`-based testing over manual `register`/`reset` patterns. These opinions align with Factory v2.5+ best practices, but older codebases may use different conventions.**
+**This skill is slightly opinionated.** It favours wiring in `autoRegister()`, explicit reset options, and `ContainerTrait`-based testing over manual `register`/`reset` patterns. Older codebases may use different conventions.
 
 ## Why this exists
 
-Factory is the most popular Swift DI library, but AI models consistently get its API wrong. They suggest `import Factory` (legacy), miss the `@MainActor` double-annotation requirement, misunderstand scope behavior, and generate test code that breaks under parallel execution.
+Factory is a popular Swift DI library, and AI models get its API wrong in ways that compile. Much of what they know is Factory 2.x, and 3.x changed the closure type, `@MainActor` rules, graph scope, decorators and SwiftUI wrappers. Some long-standing mistakes were never right in any version.
 
-These aren't subtle issues — they produce code that compiles but fails at runtime or silently uses the wrong isolation context.
+The skill starts by reading the project's resolved Factory version, then applies the 3.x rules or the 2.x differences.
 
 ### What AI models get wrong vs. what this skill corrects
 
-| Topic | What AI says (wrong) | What's actually correct |
-|-------|---------------------|------------------------|
-| Import | `import Factory` | `import FactoryKit` (Factory is legacy, causes parallel test issues) |
-| @MainActor | Annotates only the closure | Must annotate BOTH computed property AND closure |
-| `reset()` | Uses bare `reset()` | Bare reset is nuclear — always specify `.scope` or `.registration` |
-| Singletons | Assumes per-container | Singletons use global `Scope.singleton` cache, shared across all containers |
-| `@Injected` in tests | Uses property wrapper | Property wrappers bypass test overrides — call `container.type()` directly |
-| Swift Testing | Uses `setUp`/`tearDown` | Swift Testing runs tests in parallel — use `ContainerTrait` for isolation |
-| `@Observable` | Wraps in `@InjectedObject` | `@Observable` doesn't need `@InjectedObject` — resolve inline |
+| Topic | What AI writes | What is correct (3.x) |
+|---|---|---|
+| Import | `import Factory` | `import FactoryKit`; the `Factory` module was removed in 3.0.0 |
+| `@MainActor` factories | `self { @MainActor in VM() }`, the 2.x form | `@MainActor` on the property only; under a nonisolated property the closure form is an error in Swift 6 mode |
+| Resolving off the main actor | `await Container.shared.vm()` | The `await` covers only the getter; use `await Container.shared.vm.resolveOnMainActor()` |
+| `.graph` | Works as declared | Needs `manager.graphScopeEnabled` (3.3.0), which costs a global lock on every resolution |
+| `reset()` | Bare `reset()` | Bare reset is `.all`; name the option. A factory's reset is `reset(.scope)`, without a label |
+| Singletons | Per container | Global `Scope.singleton`, shared by all containers |
+| Contexts in tests | `.register` overrides `.onTest` | A matching context beats every registration, `.once()` or not |
+| Swift Testing | `setUp`/`tearDown` with a shared container | `ContainerTrait` (`@Test(.container)`) for parallel isolation |
+| Main-actor mocks in a trait | `await $0.vm.register { @MainActor in Mock() }` | `.container { @MainActor c in c.vm.register { Mock() } }` |
+| `@Observable` view models | `@InjectedObject` | `@InjectedObservable`, with `@ObservationIgnored` on `@Injected` properties |
+| Previews | `.preview { }` is previews-only; `Container.shared.preview { }` | `.preview { }` registers unconditionally; `.onPreview { }` is the previews-only context; `Container.shared { }` or `withContainer` |
+| `.onArg` / `.onSimulator` / `.onDevice` | DEBUG only | Registered in every build |
+| Trace output | `N:` marks new instances | Codes are `F`, `R`, `O` and `C` |
+| Test target dependencies | Adds `FactoryKit` next to `FactoryTesting` | `FactoryTesting` only; with `FactoryKitDynamic`, vendor `ContainerTrait.swift` instead |
 
 ## Installation
 
-### Claude Code (as a skill)
+Copy `SKILL.md` and `references/` into `~/.claude/skills/factory-di` for Claude Code or `~/.agents/skills/factory-di` for Codex:
 
 ```bash
-mkdir -p ~/.claude/skills/factory-di
-cp SKILL.md ~/.claude/skills/factory-di/
-cp -r references ~/.claude/skills/factory-di/
+mkdir -p ~/.claude/skills/factory-di                 # Codex: ~/.agents/skills/factory-di
+cp -r SKILL.md references ~/.claude/skills/factory-di/
 ```
 
-The skill activates automatically when your code imports Factory/FactoryKit or uses `@Injected`, `Container`, scopes, etc.
+The skill activates when your code imports FactoryKit or uses `@Injected`, `Container`, scopes and the other APIs its description lists.
 
-### Codex CLI (as agents)
+## Files
 
-```bash
-mkdir -p ~/.agents/skills/factory-di
-cp SKILL.md ~/.agents/skills/factory-di/
-cp -r references ~/.agents/skills/factory-di/
-```
-
-### Other AI tools (as context)
-
-The files are plain markdown — feed them as context to any AI coding assistant:
-
-- **Common mistakes & quick reference**: `SKILL.md`
-- **Container wiring & scopes**: `references/wiring.md`
-- **Design patterns**: `references/patterns.md`
-- **SwiftUI integration**: `references/swiftui.md`
-- **Testing (XCTest & Swift Testing)**: `references/testing.md`
-
-## File structure
+The files are plain Markdown, so they also work as context for other AI coding assistants.
 
 ```
-SKILL.md                      # Router + critical LLM mistakes + scope reference + decision trees
+SKILL.md                      # Version check, common mistakes, quick reference, routing
 references/
-├── wiring.md                 # Container setup, extensions, scopes, promised deps, auto-registration
-├── patterns.md               # Composition root, facade, decorator, multi-container, modular DI
-├── swiftui.md                # @Injected, @InjectedObject, @Observable, previews, environment bridge
-└── testing.md                # XCTest setup, Swift Testing with ContainerTrait, parallel isolation
+├── patterns.md               # Defining, registering, resolving, wrappers, scopes, graph, ParameterFactory, reset
+├── concurrency.md            # @MainActor and global-actor factories, resolveOnMainActor(), autoRegister wiring, isolation loss, locking
+├── swiftui.md                # @InjectedObservable, @InjectedObject, per-scene containers, previews
+├── testing.md                # ContainerTrait, actor-isolated traits, Swift Testing and XCTest, singletons, FactoryTesting setup
+├── wiring.md                 # Modules, linking, FactoryKitDynamic, promised(), AutoRegistering, contexts, decorators, tracing
+└── v2.md                     # What differs in Factory 2.x
 ```
 
 ## Sources
 
-- [hmlongco/Factory](https://github.com/hmlongco/Factory) — official repository & documentation
-- [Factory v2.5 release notes](https://github.com/hmlongco/Factory/releases) — ContainerTrait, FactoryKit module
-- Factory source code — verified API signatures, scope behavior, and container internals
+- [hmlongco/Factory](https://github.com/hmlongco/Factory): repository, README and DocC articles
+- [Release notes](https://github.com/hmlongco/Factory/releases) and `CHANGELOG`, 2.5.3 through 3.5.3
+- Factory source at the 3.5.3 and 2.5.3 tags: API signatures, scope, context, reset and locking behaviour. Where the DocC articles disagree with the source (trace codes, the circular-dependency setting's name, the trait transform for `@MainActor` mocks), the skill follows the source.
+- Compile and run checks of the isolation rules against the 3.5.3 and 2.5.3 sources, and experience migrating a large modular iOS app from 2.5.3 to 3.5.3
 
 ## Contributing
 

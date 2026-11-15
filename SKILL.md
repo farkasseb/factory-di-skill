@@ -1,216 +1,140 @@
 ---
 name: factory-di
-description: "Swift dependency injection with hmlongco/Factory 2.5+: containers, scopes, registration, @Observable, and test isolation. Imports: Factory, FactoryKit, FactoryTesting. APIs: @Injected, @LazyInjected, @WeakLazyInjected, @DynamicInjected, @InjectedObject, @InjectedObservable, Container, SharedContainer, ManagedContainer, ContainerManager, ParameterFactory, ContainerTrait, FactoryContext, promised(), scopeOnParameters, .cached/.singleton/.shared/.graph. Not for Swinject, Needle, or Android DI."
+description: "Swift dependency injection with hmlongco/Factory 3.x, with a 2.x reference: containers, scopes, registration, @MainActor factories, SwiftUI scene containers, previews and test isolation. Use for import FactoryKit, FactoryTesting or Factory, @Injected and the other property wrappers, Container, SharedContainer, ParameterFactory, ContainerTrait, promised(), resolveOnMainActor(), and .cached/.shared/.singleton/.graph scopes. Not for Swinject, Needle or Android DI."
 ---
 
 # Factory DI (hmlongco/Factory)
 
-Factory v2.5+ | Swift 5.10+ | iOS 13+ | `import FactoryKit`
+## Step 1: read the Factory version
 
-## CRITICAL: What LLMs Get Wrong
+Before writing, reviewing or debugging Factory code, find the resolved version. Skip this step when the version is already known in this session.
 
-### 1. Import `FactoryKit`, not `Factory`
+```bash
+find . -name Package.resolved -not -path '*/.build/*' -not -path '*/DerivedData/*' \
+  -exec grep -i -h -A6 'hmlongco/factory' {} + | grep -E '"(version|branch|revision)"' | sort | uniq -c
+```
 
-`Factory` is the legacy module kept for backward compatibility. It causes duplicate-module issues and breaks parallel testing. **Always use `import FactoryKit`** for new code. Exception: don't change an existing working `import Factory` unless migrating.
+The step is done when you hold a version number such as `3.5.3`. Without one:
+
+- A pin to a branch or revision has no `version`: read the requirement in `Package.swift` or the Xcode project, or ask.
+- No `Package.resolved`: the requirement decides (`from: "2.5.3"` resolves to 2.x).
+- `Podfile.lock` lists Factory, or sources say `import Factory`: 2.x (3.x is SPM only and has no `Factory` module).
+- No Factory anywhere yet: use the latest 3.x.
+
+Then branch:
+
+- **2.x**: read [references/v2.md](references/v2.md) now. Where it differs, it overrides the rules below.
+- **3.x**: the rules below apply. Keep the minor version in mind: several rules carry the tag they start at.
+
+## 3.x baseline
+
+Factory 3.5.3, `swift-tools-version` 6.1, iOS 15 / macOS 12 / tvOS 15 / watchOS 9 (from 3.4.0; 3.0.0 to 3.3.2 support iOS 13), Swift Package Manager only (CocoaPods dropped in 3.0.0), `import FactoryKit`.
+
+## What models get wrong
+
+1. **`import FactoryKit`, always.** The `Factory` module was removed in 3.0.0. Link the `FactoryKit` product, or `FactoryKitDynamic` when dynamic frameworks share Factory, and never both in one graph. Code imports `FactoryKit` either way ([wiring.md](references/wiring.md#linking)).
+
+2. **`@MainActor` goes on the factory property, and only there.**
+
+   ```swift
+   extension Container {
+       @MainActor var contentViewModel: Factory<ContentViewModel> { self { ContentViewModel() } }
+   }
+   Container.shared.contentViewModel.register { MockViewModel() }   // from @MainActor code
+   ```
+
+   `self { @MainActor in ... }` under a nonisolated property is a warning in Swift 5 mode and an error in Swift 6 mode; under a `@MainActor` property it is redundant. Full rules, global actors and test transforms: [concurrency.md](references/concurrency.md).
+
+3. **Resolution runs on the caller's executor.** `callAsFunction()` is synchronous and nonisolated, so `await Container.shared.vm()` awaits only the property getter and then builds the `@MainActor` object wherever the caller runs. From another isolation, write `await Container.shared.vm.resolveOnMainActor()` (3.2.1).
+
+4. **`.graph` needs opt-in (3.3.0).** Set `container.manager.graphScopeEnabled = true` or `defaultScope = .graph`. Evaluating a `.graph` modifier turns it on for the whole container, which then takes the global lock on every resolution, in Release too ([patterns.md](references/patterns.md#graph)).
+
+5. **`reset()` means `reset(options: .all)`.** It clears registrations, contexts, the container's caches, `defaultScope`, the container decorator, `graphScopeEnabled` and `promiseTriggersError`, then re-runs `autoRegister()` on the next resolution. Name the option: `container.reset(options: .scope)`. A factory's own reset takes no label: `container.myService.reset(.scope)`.
+
+6. **Singletons are global.** `push()`/`pop()` and container resets leave them alone. Reset with `Scope.singleton.reset()` or `container.mySingleton.reset(.scope)`. A factory reset clears a singleton only when `.singleton` is set on the factory; a singleton scoped only through `manager.defaultScope` requires `Scope.singleton.reset()` ([wiring.md](references/wiring.md#auto-registering)).
+
+7. **A matching context beats every registration.** In a test run, an `.onTest { }` on the factory wins over any `.register { }`, with or without `.once()`. Inline modifiers also re-run on each property access, so a later `.onTest` override is lost unless the definition ends in `.once()` ([wiring.md](references/wiring.md#contexts)).
+
+8. **Wire in `autoRegister()`.** It is the only setup that re-runs after `reset(options: .all)` or `.registration`, and in each fresh container a test trait creates. Registrations made once at app launch vanish there. Inside `autoRegister()`, `.register` leaves scope caches alone, singletons included ([wiring.md](references/wiring.md#auto-registering)).
+
+9. **`@Injected` in an `@Observable` class needs `@ObservationIgnored`.** For an `@Observable` view model in a view, use `@InjectedObservable`, never `@InjectedObject`.
+
+10. **`FactoryTesting` belongs in test targets only.** It compiles only with `DEBUG` and `#if compiler(>=6.1)`. List it, not `FactoryKit`, as the test target's dependency; under `FactoryKitDynamic`, skip it and copy `ContainerTrait.swift` into the test target ([testing.md](references/testing.md#setup)).
+
+11. **Factory closures are plain `() -> T` and `(P) -> T`.** They are neither `@Sendable` nor `@isolated(any)`: captures need not be Sendable, and a stored factory closure cannot be passed where `@Sendable` is required.
+
+12. **Some manager settings exist only in DEBUG builds of FactoryKit:** `trace`, `logger`, `circularDependencyTesting`, `promiseTriggersError`. Wrap their use in `#if DEBUG`.
+
+## Templates
 
 ```swift
-// CORRECT
 import FactoryKit
 
-// LEGACY — avoid for new projects
-import Factory
-```
-
-### 2. `@MainActor` needed in TWO places
-
-When a factory produces a `@MainActor`-isolated type, annotate BOTH the computed property AND the closure:
-
-```swift
-// CORRECT
-@MainActor
-var viewModel: Factory<ContentViewModel> {
-    self { @MainActor in ContentViewModel() }
-}
-
-// WRONG — compiles but causes isolation errors
-var viewModel: Factory<ContentViewModel> {
-    self { ContentViewModel() }  // missing @MainActor
-}
-```
-
-Same for `register`: `container.viewModel.register { @MainActor in MockVM() }`
-
-### 3. `reset()` is destructive
-
-Bare `reset()` uses `.all` — clears registrations, caches, defaultScope, options, and re-triggers autoRegister. Always specify options:
-
-```swift
-container.reset(options: .scope)         // clear caches only
-container.reset(options: .registration)  // restore original factories only
-container.reset()                        // NUCLEAR — clears everything
-```
-
-### 4. Singletons are NOT per-container
-
-`push()`/`pop()` and `container.reset()` do NOT affect singletons. Singletons have their own global cache.
-
-```swift
-Scope.singleton.reset()                              // reset ALL singletons
-container.mySingleton.reset(options: .scope)          // reset one singleton
-container.mySingleton.register { MockSingleton() }    // also clears singleton cache
-```
-
-### 5. `@ObservationIgnored` + `@Observable` migration
-
-In `@Observable` classes, `@Injected` properties MUST have `@ObservationIgnored`:
-
-```swift
-@Observable class MyViewModel {
-    @ObservationIgnored @Injected(\.service) private var service  // CORRECT
-    var data: [String] = []  // observed — no annotation needed
-}
-```
-
-Also: do NOT use `@InjectedObject` with `@Observable`. Use `@InjectedObservable` instead.
-
-### 6. `FactoryTesting` is test-target only — and don't confuse imports with dependencies
-
-`FactoryTesting` is guarded by `#if DEBUG` and `#if swift(>=6.1)`. Never add it to app targets.
-
-**Import vs dependency — these are different things:**
-
-```swift
-// Package.swift — target DEPENDENCIES (what SPM links)
-.testTarget(
-    name: "MyAppTests",
-    dependencies: ["FactoryTesting"]  // YES
-    // Do NOT add "FactoryKit" here — duplicates factories
-)
-
-// Test source file — IMPORTS (what Swift sees)
-import FactoryTesting  // YES — provides ContainerTrait
-import FactoryKit      // OK in source files — just don't add as target dependency above
-```
-
-Adding `FactoryKit` as a *target dependency* alongside your app creates duplicate factory registrations. Importing it in *source files* is fine — your test target already gets it transitively through your app.
-
-### 7. Context/`onTest` can override later registrations
-
-The "Factory wins" problem: inline modifiers are reapplied on every computed-property access. A later `.register` can be silently overridden by the inline context.
-
-```swift
-// The .onTest re-fires every time the computed property is accessed
-var myService: Factory<MyServiceProtocol> {
-    self { RealService() }.onTest { TestDefault() }
-}
-// This registration may be "lost" on next resolve:
-Container.shared.myService.register { SpecialMock() }
-```
-
-**Fix**: Use `.once()` modifier or define contexts in `autoRegister`. See [references/wiring.md](references/wiring.md).
-
-### 8. `autoRegister` won't clear singleton caches
-
-By design — auto-registration runs on every container creation. Clearing singletons each time would defeat their purpose. Outside of `autoRegister`, `.register` DOES clear singleton caches.
-
-### 9. Factory closures in Swift 6 are `@Sendable @isolated(any)`
-
-Not just `@Sendable`. The actual typealias: `@Sendable @isolated(any) () -> T`. This affects storing or passing factory closures.
-
-### 10. `ParameterFactory` cannot use `@Injected` wrappers
-
-No way to supply parameters at wrapper init time. Resolve directly:
-```swift
-let service = Container.shared.parameterService(42)
-```
-Also: scoped ParameterFactory caches the first argument. Use `.scopeOnParameters` for per-argument caching (parameter must be `Hashable`).
-
-## Basic Templates
-
-```swift
-// Define
 extension Container {
-    var myService: Factory<MyServiceProtocol> {
-        self { MyService() }
-    }
+    var myService: Factory<MyServiceProtocol> { self { MyService() }.cached }
+    var loader: ParameterFactory<Int, Loader> { self { Loader(id: $0) } }
 }
 
-// Inject in a class
-class MyViewModel {
+final class MyViewModel {
     @Injected(\.myService) private var service
+    private let loader = dependency(\.loader, parameter: 42)
 }
 
-// Mock in test
-Container.shared.myService.register { MockService() }
+Container.shared.myService { MockService() }                       // registration sugar (3.2.0)
+Container.shared { $0.myService { MockService() } }                // container sugar (3.2.0)
+
+@Test(.container { $0.myService { MockService() } })
+func loads() async { ... }
 ```
 
-## Routing: When to Read Each Reference
+## Where to read next
 
-- **Defining factories, resolution, scopes, wrappers, ParameterFactory, custom containers, reset** → [references/patterns.md](references/patterns.md)
-- **Testing, mocking, ContainerTrait, parallel tests, singletons in tests** → [references/testing.md](references/testing.md)
-- **SwiftUI, @Observable, @InjectedObject, previews, @MainActor** → [references/swiftui.md](references/swiftui.md)
-- **Multi-module, AutoRegistering, contexts, `.once()`, decorators, debugging** → [references/wiring.md](references/wiring.md)
+- **Defining factories, resolution, `dependency()`, property wrappers, scopes and `.graph`, `ParameterFactory`, custom containers, reset, circular dependencies**: [references/patterns.md](references/patterns.md)
+- **`@MainActor` and global-actor factories, `resolveOnMainActor()`, main-actor values wired from `autoRegister()`, lost isolation, locking in Release builds**: [references/concurrency.md](references/concurrency.md)
+- **SwiftUI wrappers, `@Observable`, per-scene containers, `withContainer`, previews**: [references/swiftui.md](references/swiftui.md)
+- **Tests: `ContainerTrait`, mocks, actor-isolated transforms, XCTest, singletons, `FactoryKitDynamic` test setup**: [references/testing.md](references/testing.md)
+- **Modules, static and dynamic linking, `promised()`, `AutoRegistering`, contexts, `.once()`, decorators, tracing**: [references/wiring.md](references/wiring.md)
+- **A 2.x project**: [references/v2.md](references/v2.md)
 
-## Property Wrapper Quick Reference
+<a id="wrappers"></a>
 
-| Wrapper | Resolves | Type | Key Caveat |
-|---------|----------|------|------------|
-| `@Injected` | Init | `T` | Default choice for classes |
-| `@LazyInjected` | First access | `T` | Mutating getter — avoid in structs |
-| `@WeakLazyInjected` | First access | `T?` | Weak ref; for delegate/parent-child |
-| `@DynamicInjected` | Every access | `T` | Always fresh; pair with scope if stateful |
-| `@InjectedObject` | Init | `T: ObservableObject` | SwiftUI only; uses StateObject; iOS 14+ |
-| `@InjectedObservable` | First access | `T: Observable` | SwiftUI only; uses State; iOS 17+ |
+## Property wrappers
 
-## Scope Quick Reference
+| Wrapper | Resolves | Type | Notes |
+|---|---|---|---|
+| `@Injected` | Owner's init | `T` | Default for classes; non-mutating getter |
+| `@LazyInjected` | First access | `T` | Lock-guarded, non-mutating getter (3.0.5) |
+| `@WeakLazyInjected` | First access | `T?` | Weak reference; parent and delegate links; lock-guarded, non-mutating getter (3.0.5) |
+| `@DynamicInjected` | Every access | `T` | Pair with a scope when state matters; non-mutating getter |
+| `@InjectedObject` | First read (3.5.0; earlier, when SwiftUI installs the view's state) | `T: ObservableObject` | SwiftUI; scene container aware (3.5.0) |
+| `@InjectedObservable` | First read | `T: Observable` | SwiftUI, iOS 17; scene container aware (3.5.0) |
+| `@InjectedContainer` | Owner's init | `C: SharedContainer` | In a SwiftUI view, the scene's container (3.5.1); otherwise the `C.shared` captured at init |
 
-| Scope | Lifetime | Managed By | Notes |
-|-------|----------|-----------|-------|
-| `.unique` | None | N/A | Default; new instance every time |
+Only `@InjectedObject`, `@InjectedObservable` (3.5.0) and `@InjectedContainer` (3.5.1) see a SwiftUI scene container; the rest always use their container type's `shared` instance (`Container.shared`, `MyContainer.shared`).
+
+<a id="scopes"></a>
+
+## Scopes
+
+| Scope | Lifetime | Cache | Reset |
+|---|---|---|---|
+| `.unique` | None (default) | None | None |
 | `.cached` | Until reset | Container | `container.reset(options: .scope)` |
-| `.shared` | While strong refs | Container (weak) | Auto-releases when unreferenced |
-| `.singleton` | Global | `Scope.singleton` | NOT per-container; `Scope.singleton.reset()` |
-| `.graph` | Resolution cycle | Graph scope | Reuses within one resolve chain |
+| `.shared` | While someone holds it | Container, weak | Releases itself |
+| `.singleton` | Process | `Scope.singleton`, global | `Scope.singleton.reset()` |
+| `.graph` | One resolution cycle | Global graph cache | Needs `graphScopeEnabled` (3.3.0) |
 
-## Decision Trees
+## Choosing
 
-### How to inject?
+- **Injection:** constructor injection or `@Injected` in classes; `@LazyInjected` to defer or break a cycle; `@DynamicInjected` for a fresh value per read; `ParameterFactory` with `container.x(param)` or `dependency(\.x, parameter:)`, since wrappers take no parameters; `@InjectedObservable` or `@InjectedObject` for a view-owned view model.
+- **Scope:** `.unique` for stateless or cheap types; `.cached` or a custom scope for session state; `.shared` for "alive while used"; `.singleton` only for truly process-wide state, since it complicates tests; `.graph` only when one resolution chain resolves the same factory twice and must share it.
 
-1. SwiftUI View resolves ViewModel from Factory? → `@InjectedObject` (ObservableObject) or `@InjectedObservable` (@Observable). If the VM manages its own deps via `@Injected`, direct `@StateObject`/`@State` ownership is also valid.
-2. Class needs service at init? → `@Injected(\.service)` or constructor injection
-3. Need lazy/deferred resolution? → `@LazyInjected(\.service)`
-4. Need always-fresh instance? → `@DynamicInjected(\.service)`
-5. Need to pass parameters? → `ParameterFactory` (no wrapper; resolve directly)
+## Defaults
 
-### Which scope?
-
-1. Stateless or cheap to create? → `.unique` (default)
-2. Shared within a session/feature? → `.cached` or custom scope
-3. Lives as long as someone holds it? → `.shared`
-4. One global instance forever? → `.singleton` (use sparingly; complicates testing)
-5. Same instance within one resolve chain? → `.graph`
-
-## Behavioral Rules
-
-**Hard rules (correctness):**
-- Factory definitions MUST be computed properties — never stored or lazy
-- `@MainActor` on both the factory property AND the closure
-- Use explicit `reset(options:)` — bare `reset()` is destructive
-- `FactoryTesting` in test targets only
-- Custom scopes: `static let`, never `static var`
-- Custom `SharedContainer`: `final class`, `shared` as `@TaskLocal static var` or `static let` — never bare `static var`
-- `await` for @MainActor factories in ContainerTrait closures
-- After changing a scoped context, also `.reset(.scope)` to clear stale cache
-
-**Defaults (prefer unless context dictates otherwise):**
-- Prefer `self { }` sugar over `Factory(self) { }`
-- Prefer protocol return types: `Factory<MyProtocol>` not `Factory<ConcreteType>`
-- Prefer constructor injection over property wrappers in new code
-- Prefer `cached` over `singleton` unless truly global instance needed
-- Always include test isolation in generated test code (ContainerTrait or push/pop)
-- Put mutable contexts in `autoRegister`, not inline in factory definitions
-- Use `promised()` for cross-module optional services
-
-**Migration / compatibility:**
-- `@retroactive AutoRegistering` when extending default Container in Swift 6 (suppresses conformance warning)
-- Upstream docs/examples may still show `import Factory` — this is migration drift, not necessarily wrong code
+- Factory definitions are computed properties, never stored or `lazy`.
+- `self { }` over `Factory(self) { }`; protocol return types over concrete ones.
+- Custom scopes are `static let`. A custom `SharedContainer` is a `final class` whose `shared` is `@TaskLocal static var` (needed by `ContainerTrait`) or `static let`.
+- `extension Container: @retroactive AutoRegistering` when the conformance lives outside FactoryKit's module.
+- Contexts go in `autoRegister()`, not inline in definitions.
+- `promised()` for factories another module implements.
+- Generated tests always isolate the container: `ContainerTrait` in Swift Testing, `push()`/`pop()` in XCTest.

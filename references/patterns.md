@@ -1,323 +1,194 @@
-# Factory Patterns & Core APIs
+# Factory Patterns and Core APIs (3.x)
 
-> **Read this file when**: defining factories, resolving dependencies, choosing between property wrappers, working with scopes, using ParameterFactory, creating custom containers, or understanding reset mechanics.
+> **Read this file when**: defining factories, resolving dependencies, choosing a property wrapper or scope, using `.graph` or `ParameterFactory`, creating custom containers, resetting state, or breaking circular dependencies.
 
-## Table of Contents
+## Defining a Factory
 
-1. [Defining a Factory](#defining)
-2. [Resolution Patterns](#resolution)
-3. [Property Wrappers](#wrappers)
-4. [Scopes](#scopes)
-5. [ParameterFactory](#parameter-factory)
-6. [Custom Containers](#custom-containers)
-7. [Constructor Injection](#constructor-injection)
-8. [Circular Dependencies](#circular)
-9. [Reset Mechanics](#reset)
-
----
-
-## Defining a Factory {#defining}
-
-Factory definitions are **computed properties** on container extensions. Never stored or lazy.
+Factory definitions are **computed properties** on container extensions, never stored or `lazy`. A `Factory` is a lightweight value rebuilt on every access, and its modifiers re-apply each time; registrations and caches live in the container's manager.
 
 ```swift
-// Idiomatic (preferred) — container creates the Factory via callAsFunction
 extension Container {
-    var myService: Factory<MyServiceProtocol> {
-        self { MyService() }
-    }
+    var myService: Factory<MyServiceProtocol> { self { MyService() } }              // preferred
+    var other: Factory<OtherProtocol> { Factory(self) { Other() } }                 // same thing, longer
+    var scoped: Factory<MyServiceProtocol> { self { MyService() }.cached }
 }
+```
 
-// Formal — explicit Factory construction (equivalent, more verbose)
+Resolve dependencies inside the closure from `self`, not `Container.shared`, so the factory works for any container instance (per-scene containers, passed test containers):
+
+```swift
 extension Container {
-    var myService: Factory<MyServiceProtocol> {
-        Factory(self) { MyService() }
-    }
+    var viewModel: Factory<ContentViewModel> { self { ContentViewModel(service: self.myService()) } }
 }
 ```
 
-**Why computed properties?** Factory structs are lightweight and transitory (like SwiftUI Views). They're created on access and immediately discarded after resolution. Stored/lazy properties create reference cycles and break Factory's registration override system.
+`@MainActor` and global-actor factories: [concurrency.md](concurrency.md#isolated-factories).
 
-### With scope
+<a id="registering"></a>
+
+## Registering
 
 ```swift
-var myService: Factory<MyServiceProtocol> {
-    self { MyService() }.cached
+Container.shared.myService.register { MockService() }
+Container.shared.myService { MockService() }                     // same, sugar (3.2.0)
+Container.shared {                                               // several at once (3.2.0)
+    $0.myService { MockService() }
+    $0.network { MockNetwork() }
+}
+let container = Container()
+container { $0.myService { MockService() } }
+```
+
+The sugar forms return `EmptyView` where SwiftUI is available, so they also work as a statement inside a `#Preview` body. `container.with { }`, `Container.shared.preview { }` and `Container.preview { }` are deprecated (3.2.0) in favour of `container { }`. The async `container { }` overload returns the container; the synchronous one does not, so write `let c = Container(); c { ... }` rather than assigning the result.
+
+<a id="resolution"></a>
+
+## Resolving
+
+```swift
+let a = Container.shared.myService()                    // callAsFunction
+let b = Container.shared.myService.resolve()            // explicit, same result
+let c = dependency(\.myService)                         // global function, Container.shared (3.0.0)
+let d = dependency(\MyContainer.myService)              // C.shared
+let e = dependency(\.loader, parameter: 42)             // ParameterFactory
+
+final class MyViewModel {
+    @Injected(\.myService) private var service              // resolved in the owner's init
+    @Injected(\MyContainer.myService) private var other     // custom container
+    let service2: MyServiceProtocol
+    init(container: Container) { service2 = container.myService() }   // constructor injection
 }
 ```
 
-### With scope and context
+The global `resolve(\.x)` is deprecated (3.0.0); use `dependency(\.x)`. `Factory.resolve()` and `$wrapper.resolve()` are not deprecated.
 
-```swift
-var myService: Factory<MyServiceProtocol> {
-    self { MyService() }
-        .cached
-        .onTest { MockService() }
-}
-```
+## Property Wrappers
 
----
+The wrapper table is in [SKILL.md](../SKILL.md#wrappers). `@LazyInjected` and `@WeakLazyInjected` work in structs and under concurrent first access since 3.0.5. SwiftUI wrappers: [swiftui.md](swiftui.md).
 
-## Resolution Patterns {#resolution}
+Projected values:
 
-### 1. callAsFunction (Service Locator)
-```swift
-let service = Container.shared.myService()
-```
+- `$injected.resolve(reset: .scope)` re-resolves (mutating on `@Injected`); `$injected.factory` returns the `Factory`.
+- `$lazy.resolvedOrNil()` checks without resolving; useful in `deinit`.
+- `$dynamic` is the `Factory` itself.
 
-### 2. Explicit resolve
-```swift
-let service = Container.shared.myService.resolve()
-```
+## Scopes
 
-### 3. @Injected (eager, on init)
-```swift
-class MyViewModel {
-    @Injected(\.myService) private var service
-}
-```
-
-### 4. @LazyInjected (lazy, on first access)
-```swift
-class MyViewModel {
-    @LazyInjected(\.myService) private var service
-}
-```
-
-### 5. @DynamicInjected (every access)
-```swift
-class MyViewModel {
-    @DynamicInjected(\.myService) private var service
-    // service is resolved fresh on every read
-}
-```
-
-### 6. Constructor injection
-```swift
-class MyViewModel {
-    let service: MyServiceProtocol
-    init(container: Container) {
-        service = container.myService()
-    }
-}
-```
-
-### 7. Custom container keyPath
-```swift
-@Injected(\MyContainer.myService) private var service
-```
-
----
-
-## Property Wrappers {#wrappers}
-
-| Wrapper | Resolves | Returns | Getter | Use Case |
-|---------|----------|---------|--------|----------|
-| `@Injected` | On init | `T` | non-mutating | Default for classes |
-| `@LazyInjected` | First access | `T` | **mutating** | Delay resolution; circular deps |
-| `@WeakLazyInjected` | First access | `T?` | **mutating** | Delegate/parent-child (weak ref) |
-| `@DynamicInjected` | Every access | `T` | non-mutating | Always-fresh; pair with scope |
-| `@InjectedObject` | On init | `T: ObservableObject` | non-mutating | SwiftUI + ObservableObject |
-| `@InjectedObservable` | First access (thunked) | `T: Observable` | non-mutating | SwiftUI + @Observable (iOS 17+) |
-
-### LazyInjected mutating getter caveat
-
-`LazyInjected.wrappedValue` has a `mutating get` because it initializes on first access. This means:
-- In **structs**, every method that reads the property must be `mutating`
-- Author's recommendation: avoid `@LazyInjected` in structs entirely; use `@Injected`, `@State`, or `@Observable` instead
-
-### Projected values
-
-- `$injected.resolve()` — force re-resolution
-- `$injected.factory` — access the underlying Factory
-- `$lazyInjected.resolvedOrNil()` — check if already resolved without triggering resolution (useful in `deinit`)
-
----
-
-## Scopes {#scopes}
-
-| Scope | Lifetime | Cache Location | Reset |
-|-------|----------|---------------|-------|
-| `.unique` (default) | None — new each time | N/A | N/A |
-| `.cached` | Until cache/container reset | Container's cache | `container.reset(options: .scope)` |
-| `.shared` | While strong refs exist | Container (weak ref) | Auto-releases |
-| `.singleton` | Forever (global) | `Scope.singleton` cache | `Scope.singleton.reset()` |
-| `.graph` | Single resolution cycle | Graph scope's own cache | Auto-clears after cycle |
-
-### Custom scopes
+The scope table is in [SKILL.md](../SKILL.md#scopes). Custom scopes, time to live and the default scope:
 
 ```swift
 extension Scope {
-    static let session = Cached()  // Use `let`, not `var` — avoids concurrency warnings
+    static let session = Cached()          // `let`, never `var`
 }
 
-// Usage
-var myService: Factory<MyServiceProtocol> {
-    self { MyService() }.scope(.session)
-}
+var myService: Factory<MyServiceProtocol> { self { MyService() }.scope(.session) }
+var token: Factory<Token> { self { Token() }.cached.timeToLive(300) }   // seconds
 
-// Reset just session-scoped items
-Container.shared.manager.reset(scope: .session)
+Container.shared.manager.reset(scope: .session)      // only this scope's items, this container
+container.manager.defaultScope = .cached             // scope for factories that name none
 ```
 
-### Time-to-live
+`.cached` and `.shared` are per container, so each scene container or test container has its own; `.singleton` is shared by all containers.
+
+<a id="graph"></a>
+
+## Graph Scope
+
+`.graph` hands one instance to every factory that resolves it within a single resolution cycle:
 
 ```swift
-var myService: Factory<MyServiceProtocol> {
-    self { MyService() }.cached.timeToLive(300) // expires after 300 seconds
-}
-```
-
-### Graph scope
-
-Reuses instances within a single resolution cycle. If `ServiceA` and `ServiceB` both depend on `SharedDep`, graph scope ensures they get the same instance during one resolution:
-
-```swift
-var sharedDep: Factory<SharedDepProtocol> {
-    self { SharedDep() }.graph
-}
-```
-
----
-
-## ParameterFactory {#parameter-factory}
-
-```swift
-// Definition
 extension Container {
-    var parameterService: ParameterFactory<Int, MyServiceProtocol> {
-        self { ParameterService(value: $0) }
-    }
+    var consumer: Factory<Consumer> { self { Consumer(id: self.idProvider(), value: self.valueProvider()) } }
+    var idProvider: Factory<IDProviding> { self { self.common() } }
+    var valueProvider: Factory<ValueProviding> { self { self.common() } }
+    private var common: Factory<CommonService> { self { CommonService() }.graph }
 }
-
-// Resolution — pass the parameter
-let service = Container.shared.parameterService(42)
 ```
 
-**Cannot use with @Injected wrappers** — no way to supply parameters at wrapper init.
-
-### Multiple parameters (use tuple)
+Since 3.3.0 graph scope must be enabled on the container:
 
 ```swift
-var tupleService: ParameterFactory<(Int, String), MyService> {
-    self { (count, name) in MyService(count: count, name: name) }
-}
+Container.shared.manager.graphScopeEnabled = true    // or:
+Container.shared.manager.defaultScope = .graph       // also sets the flag
 ```
 
-### Scoped ParameterFactory
+- If you skip it, evaluating `.graph` sets the flag lazily and DEBUG builds log `Graph scope requested on container where graphScopeEnabled was false. Results indeterminate.` The resolution that first evaluates `.graph` started without the flag and may not share the instance [inferred from source].
+- The flag is read on the container whose factory roots the cycle. A cycle rooted in a container without the flag that resolves another container's `.graph` factories may not share them [inferred from source].
+- `reset(options: .all)` clears the flag; set it again in `autoRegister()`.
+- An enabled container takes the global lock on every resolution, Release included ([concurrency.md](concurrency.md#locking)).
 
-By default, a scoped ParameterFactory caches the **first** argument's result. Subsequent arguments are ignored.
+Drop `.graph` when no chain resolves the same factory twice. When sharing beyond one cycle is acceptable, `.cached` gives the same instance without the cost.
 
-Use `.scopeOnParameters` for per-parameter caching (parameter must be `Hashable`):
+## ParameterFactory
 
 ```swift
-var service: ParameterFactory<Int, MyService> {
-    self { MyService(value: $0) }.scopeOnParameters.cached
+extension Container {
+    var loader: ParameterFactory<Int, Loader> { self { Loader(id: $0) } }
+    var pair: ParameterFactory<(Int, String), Item> { self { Item(count: $0.0, name: $0.1) } }
 }
+
+let l1 = Container.shared.loader(42)
+let l2 = dependency(\.loader, parameter: 42)
+Container.shared.loader.register { MockLoader(id: $0) }
 ```
 
----
+- No property wrapper takes parameters: resolve directly or with `dependency(_:parameter:)`.
+- A scoped `ParameterFactory` caches the first result for every parameter. Add `.scopeOnParameters` (requires `P: Hashable`) to cache per parameter value: `self { Loader(id: $0) }.scopeOnParameters.cached`.
+- `ParameterFactory` is Sendable only when `P` and `T` are.
 
-## Custom Containers {#custom-containers}
+## Custom Containers
 
 ```swift
 public final class MyContainer: SharedContainer {
-    // Option A: @TaskLocal for test isolation (recommended)
-    @TaskLocal public static var shared = MyContainer()
-
-    // Option B: static let (if you don't need test trait isolation)
-    // public static let shared = MyContainer()
-
-    // NEVER: bare `static var` — causes concurrency warnings
-
+    @TaskLocal public static var shared = MyContainer()   // required for ContainerTrait and $shared.withValue
+    // public static let shared = MyContainer()           // when no test isolation is needed
     public let manager = ContainerManager()
     public init() {}
 }
 
 extension MyContainer {
-    var myService: Factory<MyServiceProtocol> {
-        self { MyService() }.cached
-    }
+    var myService: Factory<MyServiceProtocol> { self { MyService() }.cached }
 }
 ```
 
-### Default scope for all factories in a container
+A bare `static var shared` is a concurrency error in Swift 6 mode.
 
-```swift
-let container = MyContainer()
-container.manager.defaultScope = Scope.cached
+<a id="circular"></a>
+
+## Circular Dependencies
+
+In DEBUG builds of FactoryKit, re-entering the same factory on the same container during one resolution is fatal, with the chain logged:
+
+```text
+FACTORY: Circular dependency on Container.serviceA
 ```
 
----
-
-## Constructor Injection {#constructor-injection}
-
-Resolve dependencies within the factory closure:
+Break the cycle with `@LazyInjected` or `@WeakLazyInjected` on one side, or better, extract the shared behaviour into a third type.
 
 ```swift
-extension Container {
-    var viewModel: Factory<ContentViewModel> {
-        self { ContentViewModel(service: self.myService()) }
-    }
-    var myService: Factory<MyServiceProtocol> {
-        self { MyService(network: self.networkService()) }
-    }
-    var networkService: Factory<NetworkProtocol> {
-        self { URLSessionNetwork() }
-    }
-}
+#if DEBUG
+Container.shared.manager.circularDependencyTesting = false   // global, all containers
+#endif
 ```
 
----
+Upstream's DocC article calls this property `circularDependencyTestingEnabled`; that name does not exist in the source.
 
-## Circular Dependencies {#circular}
+<a id="reset"></a>
 
-Use `@LazyInjected` or `@WeakLazyInjected` to break circular dependency chains:
+## Reset
+
+| Option | Container `reset(options:)` | Factory `reset(_:)` |
+|---|---|---|
+| `.all` (default) | Registrations, contexts, scopes and per-factory options; container caches; `defaultScope`, container decorator, `graphScopeEnabled`, `promiseTriggersError`; re-arms `autoRegister()` | That factory's options and cached instance |
+| `.registration` | Registrations only; re-arms `autoRegister()` | Its registration |
+| `.context` | Contexts only | Its contexts |
+| `.scope` | Container caches | Its cached instance (singletons included, unless the singleton scope comes only from `defaultScope`) |
+| `.none` | Nothing | Nothing |
 
 ```swift
-class ServiceA {
-    @LazyInjected(\.serviceB) var b  // resolved later, not on init
-}
-class ServiceB {
-    @Injected(\.serviceA) var a
-}
+container.reset(options: .scope)            // container: labelled
+container.manager.reset(options: .scope)    // same
+container.myService.reset(.scope)           // factory: unlabelled
+container.manager.reset(scope: .cached)     // one scope in this container
+Scope.singleton.reset()                     // all singletons
 ```
-
-Factory detects circular dependencies in DEBUG mode (default max depth: 8). Configure via:
-```swift
-Container.shared.manager.dependencyChainTestMax = 12
-```
-
----
-
-## Reset Mechanics {#reset}
-
-### FactoryResetOptions
-
-| Option | Clears | Use Case |
-|--------|--------|----------|
-| `.all` | Registrations + caches + options + defaultScope + re-triggers autoRegister | Full reset (destructive!) |
-| `.registration` | Only registration overrides | Restore original factories, keep caches |
-| `.scope` | Only scope caches | Keep registrations, clear cached instances |
-| `.context` | Only context overrides | Keep registrations and caches |
-| `.none` | Nothing | No-op |
-
-### Per-container
-```swift
-container.reset(options: .scope)        // surgical
-container.manager.reset(options: .all)  // equivalent to container.reset()
-```
-
-### Per-factory
-```swift
-container.myService.reset()                    // clears registration + scope
-container.myService.reset(options: .scope)     // clears only cached instance
-```
-
-### Per-scope type
-```swift
-container.manager.reset(scope: .cached)  // clears all .cached items in this container
-Scope.singleton.reset()                  // clears ALL singletons globally
-```
-
-**Remember**: `container.reset()` with no arguments uses `.all` — this is destructive. Always specify options when you don't want a full reset.

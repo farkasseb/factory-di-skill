@@ -1,155 +1,102 @@
-# Factory Wiring & Composition
+# Factory Wiring and Composition (3.x)
 
-> **Read this file when**: working with multi-module architecture, AutoRegistering, promised factories, contexts, decorators, the `.once()` modifier, debugging/tracing, or functional injection.
+> **Read this file when**: wiring several modules, choosing between the `FactoryKit` and `FactoryKitDynamic` products, using `promised()` or `AutoRegistering`, adding contexts or `.once()`, adding decorators, or tracing resolutions.
 
-## Table of Contents
+## Multi-Module Architecture
 
-1. [Multi-Module Architecture](#multi-module)
-2. [AutoRegistering](#auto-registering)
-3. [Contexts](#contexts)
-4. [The `.once()` Modifier](#once)
-5. [Decorators](#decorators)
-6. [Debugging and Tracing](#debugging)
-7. [Functional Injection](#functional)
-
----
-
-## Multi-Module Architecture {#multi-module}
-
-### Same-module pattern
-
-Protocol and implementation in same module — straightforward:
+Protocol and implementation in one module:
 
 ```swift
-// In MyModule
 public protocol AccountLoading { func load() -> [Account] }
 
 extension Container {
-    public var accountLoader: Factory<AccountLoading> {
-        self { AccountLoaderImpl() }
-    }
+    public var accountLoader: Factory<AccountLoading> { self { AccountLoader() } }
 }
 ```
 
-### Cross-module with promised()
-
-When the protocol is in one module and the implementation is in another:
+Protocol in one module, implementation in another: the lower module promises the factory, and a module that sees both registers it.
 
 ```swift
-// In ModuleA (protocol module)
+// Lower module
 extension Container {
     public var accountLoader: Factory<AccountLoading?> { promised() }
 }
 
-// In ModuleB (implementation module) — registers in app target
+// App module
 extension Container: @retroactive AutoRegistering {
     public func autoRegister() {
-        accountLoader.register { RealAccountLoader() }
+        accountLoader.register { AccountLoader() }
     }
 }
 ```
 
-`promised()` returns `nil` by default but triggers `fatalError` in DEBUG if resolved without registration — catching missing wiring early.
+`promised()` returns `Factory<T?>` (or `ParameterFactory<P, T?>`). Resolved unregistered, it calls `fatalError` in DEBUG builds while `manager.promiseTriggersError` is true (the default outside previews), and returns `nil` otherwise. Main-actor values provided this way: [concurrency.md](concurrency.md#autoregister-main-actor).
 
-### Adaptor pattern for third-party libraries
+Third-party libraries go behind your own protocol, with an adaptor registered as the factory's implementation.
 
-```swift
-// Wrapper protocol in your module
-protocol AnalyticsEngine { func track(_ event: String) }
+Upstream's Modules article says `public import FactoryKit` in a module that owns all Factory definitions re-exports FactoryKit to its consumers. It does not: `public import` (SE-0409) only allows FactoryKit types in that module's public API, and consumers still need `import FactoryKit`. Only the underscored `@_exported import FactoryKit` re-exports.
 
-// Adaptor in app target
-class FirebaseAnalyticsAdaptor: AnalyticsEngine {
-    func track(_ event: String) { Analytics.logEvent(event, parameters: nil) }
-}
+<a id="linking"></a>
 
-extension Container {
-    var analytics: Factory<AnalyticsEngine> {
-        self { FirebaseAnalyticsAdaptor() }
-    }
-}
-```
+## Linking: FactoryKit or FactoryKitDynamic
 
----
+One process needs exactly one copy of FactoryKit, or registrations made against one `Container.shared` are invisible to code linked against another.
 
-## AutoRegistering {#auto-registering}
+| Graph | Product |
+|---|---|
+| Single app target, or static modules linked into one binary | `FactoryKit` (default) |
+| Dynamic frameworks, more than one of which (or one plus the app) uses Factory | `FactoryKitDynamic` (3.0.2): one shared dylib |
 
-Called once before the first resolution on a container. Use for cross-module wiring, context setup, and default scope configuration.
+- Sources import `FactoryKit` with either product.
+- Never mix the two products in one dependency graph; SwiftPM does not diagnose it.
+- With `FactoryKitDynamic`, tests vendor `ContainerTrait.swift` instead of linking FactoryTesting ([testing.md](testing.md#setup)).
+- Since 3.0.0, type keys use `ObjectIdentifier`, so duplicated copies no longer share keys by type name; `FactoryKitDynamic` is the fix.
+- FactoryKit declares `extension StaticString: @retroactive Hashable` publicly (3.3.0). A client's own `StaticString` `Hashable` or `Equatable` conformance now collides with it.
+
+<a id="auto-registering"></a>
+
+## AutoRegistering
+
+`autoRegister()` runs before the first resolution or registration on each container instance, and again after `reset(options: .all)` or `.registration`. It runs on whatever thread triggers it, under the container's lock.
 
 ```swift
 extension Container: @retroactive AutoRegistering {
-    func autoRegister() {
-        // Cross-module wiring
-        accountLoader.register { RealAccountLoader() }
-
-        // Context-based mocking
-        #if DEBUG
+    public func autoRegister() {
+        accountLoader.register { AccountLoader() }
         analytics.onTest { MockAnalytics() }
         myService.onPreview { PreviewService() }
-        #endif
-
-        // Default scope
-        manager.defaultScope = Scope.cached
+        manager.defaultScope = .cached
     }
 }
 ```
 
-**Key behaviors**:
-- `@retroactive` is required in Swift 6 when extending the default `Container`
-- Called on each container **instance** creation, before first resolve
-- `reset(options: .all)` re-triggers autoRegister on next resolve
-- `reset(options: .registration)` also re-triggers autoRegister
-- **Registration inside autoRegister does NOT clear singleton caches** — by design
+- `@retroactive` silences the warning about conforming an imported type to an imported protocol.
+- Registrations here clear no scope cache, singletons included. Outside `autoRegister()`, `.register` clears the factory's cached instance, but only when the definition names a scope: a factory scoped only by `manager.defaultScope` keeps its cached instance until `reset(.scope)`, or `Scope.singleton.reset()` when the default scope is `.singleton`.
+- Settings that `reset(options: .all)` clears (`defaultScope`, `graphScopeEnabled`, the container decorator) belong here, so they come back after a reset.
 
----
+<a id="contexts"></a>
 
-## Contexts {#contexts}
+## Contexts
 
-### Available contexts
+| Modifier | Applies when | Registered in |
+|---|---|---|
+| `.onArg("x")`, `.onArgs([...])` | `ProcessInfo.processInfo.arguments` contains it, or a runtime argument set with `FactoryContext.setArg` matches | all builds |
+| `.onPreview` | `XCODE_RUNNING_FOR_PREVIEWS` is `"1"` | DEBUG builds only |
+| `.onTest` | `XCTestConfigurationFilePath` is set, or the process name contains `xctest` or `swiftpm-testing-helper` | DEBUG builds only |
+| `.onSimulator` | `SIMULATOR_UDID` is set | all builds |
+| `.onDevice` | `SIMULATOR_UDID` is not set | all builds |
+| `.onDebug` | the FactoryKit build has `DEBUG` | DEBUG builds only |
 
-| Context | Availability | Check |
-|---------|-------------|-------|
-| `.test` / `onTest` | DEBUG only | `XCTestCase` in environment |
-| `.preview` / `onPreview` | DEBUG only | `XCODE_RUNNING_FOR_PREVIEWS` |
-| `.debug` / `onDebug` | DEBUG only | `#if DEBUG` |
-| `.simulator` / `onSimulator` | Always | `#if targetEnvironment(simulator)` |
-| `.device` / `onDevice` | Always | `!simulator` |
-| `.arg(String)` / `onArg` | DEBUG only | `ProcessInfo.arguments.contains` |
-| `.args([String])` / `onArgs` | DEBUG only | Multiple argument match |
+"DEBUG builds only": in a FactoryKit build without `DEBUG`, the modifier does nothing. Wrap Release-unsafe mocks registered with `.onArg` in `#if DEBUG` yourself.
 
-### Precedence order
-
-`arg(s)` > `preview` > `test` > `simulator` > `device` > `debug` > `registered` > `original`
-
-### The "Factory wins" problem
-
-Inline context modifiers are reapplied on **every** computed property access:
-
-```swift
-extension Container {
-    var myService: Factory<MyServiceProtocol> {
-        self { RealService() }
-            .onTest { TestService() }  // reapplied every time
-    }
-}
-
-// Later in test:
-Container.shared.myService.register { SpecialMock() }
-// On next resolve, the .onTest context is reapplied and may override SpecialMock!
-```
-
-**Solutions**:
-1. Use `.once()` modifier (see below)
-2. Define contexts in `autoRegister` instead of inline
-3. If you change a scoped context, also `.reset(.scope)` to clear stale cache
-
-### Runtime arguments
+Precedence, first match wins: arguments, runtime arguments, preview, test, simulator, device, debug, then the registration, then the original factory. **A matching context therefore beats any `.register`.** In a test run with `.onTest` defined, `container.x.register { Mock() }` has no effect, with or without `.once()`.
 
 ```swift
 FactoryContext.setArg("dark", forKey: "theme")
 FactoryContext.removeArg(forKey: "theme")
 
 extension Container {
-    var styleSystem: Factory<Theme> {
+    var theme: Factory<Theme> {
         self { StandardTheme() }
             .onArg("light") { LightTheme() }
             .onArg("dark") { DarkTheme() }
@@ -157,118 +104,90 @@ extension Container {
 }
 ```
 
----
+### Inline modifiers and `.once()`
 
-## The `.once()` Modifier {#once}
-
-Prevents a modifier from being reapplied after first execution. Critical for contexts that should not override later registrations:
+Modifiers inside a definition re-run on every access of the computed property. A later override of the same kind, such as a test's own `.onTest { }`, is replaced on the next access:
 
 ```swift
 extension Container {
-    var myService: Factory<MyServiceProtocol> {
-        self { RealService() }
-            .onTest { TestService() }
-            .once()  // context applied once, then locked
-    }
+    var myService: Factory<MyServiceProtocol> { self { RealService() }.onTest { TestService() } }
 }
 
-// Now this registration will stick:
-Container.shared.myService.register { SpecialMock() }
+Container.shared.myService.onTest { SpecialMock() }
+Container.shared.myService()          // TestService: the inline .onTest re-applied
 ```
 
-Without `.once()`, inline contexts are recalculated on every access to the computed property, potentially "winning" over later registrations.
+`.once()` makes every modifier before it apply only on the first access:
 
-**Best practice**: Use `.once()` on any factory with inline contexts that might be overridden in tests. Or better yet, define contexts in `autoRegister`.
+```swift
+var myService: Factory<MyServiceProtocol> {
+    self { RealService() }
+        .singleton
+        .onTest { TestService() }
+        .once()
+}
 
----
+Container.shared.myService.onTest { SpecialMock() }     // sticks
+```
 
-## Decorators {#decorators}
+To override per test:
 
-### Per-factory decorator
+- Define contexts in `autoRegister()` instead of inline. A test can then call `.onTest { }` again, or `reset(.context)` and `register`.
+- Or end the definition with `.once()`, as above; then `reset(.context)` followed by `register` also works.
+- After changing a scoped factory's context, also `reset(.scope)` so a cached instance does not hide the change.
 
-Runs on every resolution, including cached returns:
+## Decorators
 
 ```swift
 var myService: Factory<MyServiceProtocol> {
     self { MyService() }
         .cached
-        .decorator { print("Resolved: \(type(of: $0))") }
-}
-```
-
-### Per-container decorator
-
-Sees every dependency resolved by the container:
-
-```swift
-Container.shared.decorator { instance in
-    print("Container resolved: \(type(of: instance))")
+        .decorator { service in print("resolved \(service)") }            // every resolution, cache hits included
 }
 
-// Remove decorator
-Container.shared.decorator(nil)
-```
-
----
-
-## Debugging and Tracing {#debugging}
-
-### Enable tracing (DEBUG only)
-
-```swift
-Container.shared.manager.trace = true
-```
-
-### Custom logger
-
-```swift
-Container.shared.manager.logger = { message in
-    os_log("%{public}s", message)
-}
-```
-
-### Trace output format
-
-```
-0: Factory.Container.cycleDemo<CycleDemo> = N:105553131389696
-1:     Factory.Container.aService<AServiceType> = N:105553119821680
-2:         Factory.Container.implementsAB<AServiceType & BServiceType> = N:105553119821680
-3:             Factory.Container.networkService<NetworkService> = N:105553119770688
-1:     Factory.Container.bService<BServiceType> = N:105553119821680
-2:         Factory.Container.implementsAB<AServiceType & BServiceType> = C:105553119821680
-```
-
-- Depth (0 = root)
-- Factory path and type
-- `N:` = new instance, `C:` = cached, `F:` = from registration override
-
-### Circular dependency detection
-
-Factory detects circular chains in DEBUG mode. Default max depth: 8.
-
-```swift
-Container.shared.manager.dependencyChainTestMax = 12  // increase if needed
-```
-
----
-
-## Functional Injection {#functional}
-
-Inject functions instead of objects:
-
-```swift
-extension Container {
-    var mathService: Factory<(Int, Int) -> Int> {
-        self { { $0 + $1 } }
+var tracked: Factory<Tracker> {
+    self { Tracker() }.cached.decorator { tracker, instantiated in        // 3.0.0
+        if instantiated { tracker.start() }                                // only for new instances
     }
 }
 
-// Usage
-let add = Container.shared.mathService()
-let result = add(2, 3) // 5
-
-// Mock
-Container.shared.mathService.register { { _, _ in 42 } }
+Container.shared.decorator { instance in print("container resolved \(type(of: instance))") }
+Container.shared.decorator(nil)
 ```
 
-Useful for injecting pure functions, closures, or simple transformations without creating wrapper types.
+- Since 3.1.0 a factory decorator **replaces** the container decorator for that factory; the container decorator runs only for factories without their own.
+- A factory decorator closure is `@Sendable`; the container decorator is a plain `(Any) -> Void`.
+- `reset(options: .all)` removes the container decorator.
+
+## Tracing and Logging
+
+```swift
+#if DEBUG
+Container.shared.manager.trace = true                         // global, all containers
+Container.shared.manager.logger = { message in os_log("%{public}s", message) }
+#endif
+```
+
+Each trace line holds the depth, `ContainerType.factoryName<Type>`, then a code, the object's address and its type. Codes [source]:
+
+| Code | Meaning |
+|---|---|
+| `F` | New instance from the original factory |
+| `R` | New instance from a `.register` registration |
+| `O` | New instance from a context override (`.onTest`, `.onArg`, ...) |
+| `C` | Returned from a scope cache |
+
+Upstream's Debugging article shows an `N:` prefix; the code never emits it.
+
+Circular-dependency detection: [patterns.md](patterns.md#circular).
+
+## Functional Injection
+
+```swift
+extension Container {
+    var add: Factory<(Int, Int) -> Int> { self { { $0 + $1 } } }
+}
+
+let sum = Container.shared.add()(2, 3)
+Container.shared.add.register { { _, _ in 42 } }
+```
