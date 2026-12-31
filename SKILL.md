@@ -34,7 +34,7 @@ Factory 3.5.3, `swift-tools-version` 6.1, iOS 15 / macOS 12 / tvOS 15 / watchOS 
 
 1. **`import FactoryKit`, always.** The `Factory` module was removed in 3.0.0. Link the `FactoryKit` product, or `FactoryKitDynamic` when dynamic frameworks share Factory, and never both in one graph. Code imports `FactoryKit` either way ([wiring.md](references/wiring.md#linking)).
 
-2. **`@MainActor` goes on the factory property, and only there.**
+2. **`@MainActor` goes on the factory property, and only there (3.x; 2.x needs it on the closure too, see [v2.md](references/v2.md)).**
 
    ```swift
    extension Container {
